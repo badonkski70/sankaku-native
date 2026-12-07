@@ -98,7 +98,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -938,31 +940,72 @@ fun BrowseScreen(
                 items(items.itemCount) { i ->
                     items[i]?.let { post ->
                         SelectableCard(post, post.id in picking, onOpen, onLongPress) {
-                            Box {
-                                AsyncImage(
-                                    model = post.previewUrl.ifEmpty { post.bestUrl },
-                                    contentDescription = post.id,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxWidth().aspectRatio(0.75f),
-                                )
-                                Surface(
-                                    color = Color.Black.copy(alpha = 0.6f),
-                                    modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
-                                ) {
-                                    Text(
-                                        (if (post.isVideo) "▶" else "") + post.rating.uppercase(),
-                                        color = Color.White,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                                    )
-                                }
-                            }
+                            PostThumb(post, compact = columns >= 4)
                         }
                     }
                 }
             }
             PagingError(items)
             PagingLoading(items)
+        }
+    }
+}
+
+private fun formatFileSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024 -> "%.1f MB".format(bytes / 1048576.0)
+    bytes >= 1024L -> "%d KB".format(bytes / 1024)
+    else -> "$bytes B"
+}
+
+@Composable
+private fun ThumbBadge(text: String, modifier: Modifier, compact: Boolean = false) {
+    val style = if (compact) MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 11.sp)
+    else MaterialTheme.typography.labelSmall
+    Surface(color = Color.Black.copy(alpha = 0.6f), modifier = modifier.padding(if (compact) 2.dp else 4.dp)) {
+        Text(
+            text,
+            color = Color.White,
+            style = style,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = if (compact) 3.dp else 4.dp, vertical = if (compact) 1.dp else 2.dp),
+        )
+    }
+}
+
+/** Shared thumbnail tile with rating/video, file size, resolution, and optional expiry state. */
+@Composable
+private fun PostThumb(post: Post, showExpired: Boolean = false, compact: Boolean = false) {
+    var expired by remember(post.id) { mutableStateOf(false) }
+    Box {
+        AsyncImage(
+            model = post.previewUrl.ifEmpty { post.bestUrl },
+            contentDescription = post.id,
+            contentScale = ContentScale.Crop,
+            onState = { if (showExpired && it is AsyncImagePainter.State.Error) expired = true },
+            modifier = Modifier.fillMaxWidth().aspectRatio(0.75f),
+        )
+        if (showExpired && expired) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.75f),
+                modifier = Modifier.matchParentSize(),
+            ) {
+                Box(Modifier.padding(8.dp), contentAlignment = Alignment.Center) {
+                    Text(
+                        "Saved link\nexpired",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+        } else {
+            val tag = (if (post.isVideo) "▶" else "") + post.rating.uppercase()
+            if (tag.isNotEmpty()) ThumbBadge(tag, Modifier.align(Alignment.TopStart), compact)
+            if (post.fileSize > 0) ThumbBadge(formatFileSize(post.fileSize), Modifier.align(Alignment.TopEnd), compact)
+            if (post.width > 0 && post.height > 0) {
+                ThumbBadge("${post.width}×${post.height}", Modifier.align(Alignment.BottomStart), compact)
+            }
         }
     }
 }
@@ -974,32 +1017,9 @@ fun BrowseScreen(
  * obfuscated form), so an expired one gets an honest tile instead of a blank box.
  */
 @Composable
-private fun CachedThumb(post: Post, onOpen: () -> Unit) {
-    var expired by remember(post.id) { mutableStateOf(false) }
+private fun CachedThumb(post: Post, compact: Boolean = false, onOpen: () -> Unit) {
     Card(Modifier.padding(4.dp).clickable(onClick = onOpen)) {
-        Box {
-            AsyncImage(
-                model = post.previewUrl.ifEmpty { post.bestUrl },
-                contentDescription = post.id,
-                contentScale = ContentScale.Crop,
-                onState = { if (it is AsyncImagePainter.State.Error) expired = true },
-                modifier = Modifier.fillMaxWidth().aspectRatio(0.75f),
-            )
-            if (expired) {
-                Surface(
-                    color = Color.Black.copy(alpha = 0.75f),
-                    modifier = Modifier.matchParentSize(),
-                ) {
-                    Box(Modifier.padding(8.dp), contentAlignment = Alignment.Center) {
-                        Text(
-                            "Saved link\nexpired",
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                    }
-                }
-            }
-        }
+        PostThumb(post, showExpired = true, compact = compact)
     }
 }
 
@@ -1033,12 +1053,7 @@ fun FavoritesScreen(
                         items[i]?.let { raw ->
                             val post = if (raw.isFavorited) raw else raw.copy(isFavorited = true)
                             SelectableCard(post, post.id in picking, onOpen, onLongPress) {
-                                AsyncImage(
-                                    model = post.previewUrl.ifEmpty { post.bestUrl },
-                                    contentDescription = post.id,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxWidth().aspectRatio(0.75f),
-                                )
+                                PostThumb(post, compact = columns >= 4)
                             }
                         }
                     }
@@ -1057,7 +1072,7 @@ fun FavoritesScreen(
         LazyVerticalStaggeredGrid(columns = StaggeredGridCells.Fixed(columns), modifier = Modifier.fillMaxSize()) {
             items(favs.size) { i ->
                 val post = favs[i]
-                CachedThumb(post) { onOpen(post) }
+                CachedThumb(post, compact = columns >= 4) { onOpen(post) }
             }
         }
     }
@@ -1090,43 +1105,8 @@ fun HistoryScreen(
         LazyVerticalStaggeredGrid(columns = StaggeredGridCells.Fixed(columns), modifier = Modifier.fillMaxSize()) {
             items(entries.size, key = { entries[it].post.id }) { i ->
                 val post = entries[i].post
-                var expired by remember(post.id) { mutableStateOf(false) }
                 SelectableCard(post, post.id in picking, onOpen, onLongPress) {
-                    Box {
-                        AsyncImage(
-                            model = post.previewUrl.ifEmpty { post.bestUrl },
-                            contentDescription = post.id,
-                            contentScale = ContentScale.Crop,
-                            onState = { if (it is AsyncImagePainter.State.Error) expired = true },
-                            modifier = Modifier.fillMaxWidth().aspectRatio(0.75f),
-                        )
-                        if (expired) {
-                            Surface(
-                                color = Color.Black.copy(alpha = 0.75f),
-                                modifier = Modifier.matchParentSize(),
-                            ) {
-                                Box(Modifier.padding(8.dp), contentAlignment = Alignment.Center) {
-                                    Text(
-                                        "Saved link\nexpired",
-                                        color = Color.White,
-                                        style = MaterialTheme.typography.labelSmall,
-                                    )
-                                }
-                            }
-                        } else {
-                            Surface(
-                                color = Color.Black.copy(alpha = 0.6f),
-                                modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
-                            ) {
-                                Text(
-                                    (if (post.isVideo) "▶" else "") + post.rating.uppercase(),
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                                )
-                            }
-                        }
-                    }
+                    PostThumb(post, showExpired = true, compact = columns >= 4)
                 }
             }
         }
