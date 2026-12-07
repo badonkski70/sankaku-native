@@ -162,6 +162,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val query = MutableStateFlow("")
     private val authBump = MutableStateFlow(0)
+    // separate from authBump so hearting only refreshes accountFavs, not the Browse pager
+    private val favsBump = MutableStateFlow(0)
 
     init {
         viewModelScope.launch {
@@ -219,7 +221,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     val accountFavs: Flow<PagingData<Post>> =
-        combine(account, authBump) { a, _ -> a?.name }
+        combine(account, authBump, favsBump) { a, _, _ -> a?.name }
             .flatMapLatest { name ->
                 if (name == null) flowOf(PagingData.empty()) else postsPager("fav:$name")
             }
@@ -292,7 +294,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             posts.forEach { p ->
                 runCatching { if (fav) Api.service.favorite(p.id) else Api.service.unfavorite(p.id) }
             }
-            authBump.value += 1
+            favsBump.value += 1
         }
     }
 
@@ -426,7 +428,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 if (wasFav) Api.service.unfavorite(post.id) else Api.service.favorite(post.id)
             }
-            authBump.value += 1
+            favsBump.value += 1
         }
     }
     fun removeDl(e: DlEntry) = removeDl(listOf(e))
