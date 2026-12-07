@@ -49,6 +49,7 @@ data class Post(
     val width: Int = 0,
     val height: Int = 0,
     @SerialName("fav_count") val favCount: Int = 0,
+    @SerialName("is_favorited") val isFavorited: Boolean = false,
     @SerialName("redirect_to_signup") val redirectToSignup: Boolean = false,
     val tags: List<Tag> = emptyList(),
 ) : java.io.Serializable {

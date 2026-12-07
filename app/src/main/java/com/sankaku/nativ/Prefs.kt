@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
 val Context.dataStore by preferencesDataStore("settings")
@@ -35,6 +36,8 @@ object PrefKeys {
     val apiToken = stringPreferencesKey("api_token")
     // SAF tree uri the user picked; empty means the stock Downloads folder
     val downloadTree = stringPreferencesKey("download_tree")
+    // JSON array of ViewEntry, newest first, capped at 200
+    val viewHistory = stringPreferencesKey("view_history")
 }
 
 @Serializable
@@ -49,6 +52,9 @@ data class DlEntry(
 
 @Serializable
 data class Account(val name: String, val email: String = "")
+
+@Serializable
+data class ViewEntry(val post: Post, val at: Long) : java.io.Serializable
 
 class PrefsStore(private val ctx: Context) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
@@ -81,6 +87,10 @@ class PrefsStore(private val ctx: Context) {
     }
     val downloadTree: Flow<String?> = ctx.dataStore.data.map {
         it[PrefKeys.downloadTree]?.takeIf { t -> t.isNotBlank() }
+    }
+    val viewHistory: Flow<List<ViewEntry>> = ctx.dataStore.data.map { prefs ->
+        val raw = prefs[PrefKeys.viewHistory] ?: return@map emptyList()
+        runCatching { json.decodeFromString(ListSerializer(ViewEntry.serializer()), raw) }.getOrDefault(emptyList())
     }
     suspend fun setTheme(v: String) { ctx.dataStore.edit { it[PrefKeys.theme] = v } }
     suspend fun setRatings(v: Set<String>) { ctx.dataStore.edit { it[PrefKeys.ratings] = v } }
@@ -144,6 +154,32 @@ class PrefsStore(private val ctx: Context) {
         ctx.dataStore.edit {
             if (uri == null) it.remove(PrefKeys.downloadTree) else it[PrefKeys.downloadTree] = uri
         }
+    }
+
+    suspend fun recordView(post: Post) {
+        ctx.dataStore.edit { prefs ->
+            val cur = prefs[PrefKeys.viewHistory]
+                ?.let { runCatching { json.decodeFromString(ListSerializer(ViewEntry.serializer()), it) }.getOrNull() }
+                ?: emptyList()
+            val next = (listOf(ViewEntry(post, System.currentTimeMillis())) + cur.filterNot { it.post.id == post.id })
+                .take(200)
+            prefs[PrefKeys.viewHistory] = json.encodeToString(ListSerializer(ViewEntry.serializer()), next)
+        }
+    }
+
+    suspend fun updateViewHistoryFav(id: String, fav: Boolean) {
+        ctx.dataStore.edit { prefs ->
+            val raw = prefs[PrefKeys.viewHistory] ?: return@edit
+            val cur = runCatching { json.decodeFromString(ListSerializer(ViewEntry.serializer()), raw) }.getOrNull()
+                ?: return@edit
+            if (cur.none { it.post.id == id }) return@edit
+            val next = cur.map { if (it.post.id == id) it.copy(post = it.post.copy(isFavorited = fav)) else it }
+            prefs[PrefKeys.viewHistory] = json.encodeToString(ListSerializer(ViewEntry.serializer()), next)
+        }
+    }
+
+    suspend fun clearViewHistory() {
+        ctx.dataStore.edit { it.remove(PrefKeys.viewHistory) }
     }
 
     suspend fun clearAccount() {

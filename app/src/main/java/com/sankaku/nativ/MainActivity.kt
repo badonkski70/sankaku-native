@@ -67,6 +67,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -117,7 +118,9 @@ import coil3.compose.AsyncImagePainter
 import java.io.IOException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.delay
@@ -157,6 +160,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val blacklist = prefs.blacklist.stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
     val favList = prefs.favs.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val history = prefs.history.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val viewHistory = prefs.viewHistory.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val account = prefs.account.stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val loginError = MutableStateFlow<String?>(null)
 
@@ -164,6 +168,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val authBump = MutableStateFlow(0)
     // separate from authBump so hearting only refreshes accountFavs, not the Browse pager
     private val favsBump = MutableStateFlow(0)
+    // in-session favorite overrides so UI flips immediately without refreshing Browse
+    private val _favOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val favOverrides: StateFlow<Map<String, Boolean>> = _favOverrides
+    private val syncingFavs = mutableSetOf<String>()
+    private val syncedFavState = mutableMapOf<String, Boolean>()
+    private val _favErrors = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val favErrors: SharedFlow<String> = _favErrors
 
     init {
         viewModelScope.launch {
@@ -239,6 +250,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     prefs.saveAccount(res.accessToken, res.tokenType, res.currentUser.name, res.currentUser.email ?: "")
                 }
                 AuthState.header = prefs.authHeader.first()
+                _favOverrides.value = emptyMap()
+                syncedFavState.clear()
                 authBump.value += 1
                 AuthState.expired.value = false
                 // same credentials, second host — only possible with a password
@@ -261,6 +274,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         AuthState.header = null
         AuthState.apiHeader = null
         AuthState.expired.value = false
+        _favOverrides.value = emptyMap()
+        syncedFavState.clear()
         authBump.value += 1
     }
 
@@ -282,21 +297,57 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setBlacklistCsv(csv: String) = viewModelScope.launch {
         prefs.setBlacklist(csv.split(",", " ", "\n").map { it.trim().lowercase().replace(" ", "_") }.filter { it.isNotBlank() }.toSet())
     }
+    fun isPostFav(post: Post): Boolean =
+        if (account.value == null) favList.value.any { it.id == post.id }
+        else _favOverrides.value[post.id] ?: post.isFavorited
+
     /**
-     * Hearting keeps the local cache in step so signed-out use still works, and
-     * best-effort mirrors to the account when signed in — the favourites tab reads
-     * the account, so without the write the heart would look like it did nothing.
+     * Explicit set, serialized per post id so a quick unfavorite cannot race ahead
+     * of an in-flight favorite. Reverts and reports on API failure instead of lying.
      */
-    /** Bulk apply for multi-select. [fav] is explicit so it can't invert. */
     fun setFavs(posts: List<Post>, fav: Boolean) = viewModelScope.launch {
-        posts.forEach { prefs.setFav(it, fav) }
-        if (account.value != null) {
-            posts.forEach { p ->
-                runCatching { if (fav) Api.service.favorite(p.id) else Api.service.unfavorite(p.id) }
+        if (account.value == null) {
+            posts.forEach {
+                prefs.setFav(it, fav)
+                prefs.updateViewHistoryFav(it.id, fav)
             }
-            favsBump.value += 1
+            return@launch
+        }
+        posts.forEach { p ->
+            syncedFavState.putIfAbsent(p.id, _favOverrides.value[p.id] ?: p.isFavorited)
+        }
+        _favOverrides.value = _favOverrides.value + posts.associate { it.id to fav }
+        posts.forEach { p ->
+            if (!syncingFavs.add(p.id)) return@forEach
+            viewModelScope.launch {
+                try {
+                    while (true) {
+                        val want = _favOverrides.value[p.id] ?: break
+                        if (syncedFavState[p.id] == want) break
+                        val res = runCatching {
+                            if (want) Api.service.favorite(p.id) else Api.service.unfavorite(p.id)
+                        }
+                        if (res.isSuccess) {
+                            syncedFavState[p.id] = want
+                            prefs.setFav(p.copy(isFavorited = want), want)
+                            prefs.updateViewHistoryFav(p.id, want)
+                            favsBump.value += 1
+                        } else {
+                            val last = syncedFavState[p.id] ?: p.isFavorited
+                            _favOverrides.value = _favOverrides.value + (p.id to last)
+                            _favErrors.tryEmit("Favourite sync failed: ${res.exceptionOrNull()?.shortMessage() ?: "error"}")
+                            break
+                        }
+                    }
+                } finally {
+                    syncingFavs.remove(p.id)
+                }
+            }
         }
     }
+
+    fun recordView(post: Post) = viewModelScope.launch { prefs.recordView(post) }
+    fun clearViewHistory() = viewModelScope.launch { prefs.clearViewHistory() }
 
     /**
      * Downloads that share a stem are numbered in download order, so
@@ -421,15 +472,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }.getOrDefault(emptyList())
     }
 
-    fun toggleFav(post: Post) = viewModelScope.launch {
-        val wasFav = favList.value.any { it.id == post.id }
-        prefs.toggleFav(post)
-        if (account.value != null) {
-            runCatching {
-                if (wasFav) Api.service.unfavorite(post.id) else Api.service.favorite(post.id)
-            }
-            favsBump.value += 1
-        }
+    fun toggleFav(post: Post) {
+        setFavs(listOf(post), !isPostFav(post))
+    }
+
+    /** Drop settled overrides on manual refresh so server state wins. */
+    fun clearSyncedFavOverrides() {
+        _favOverrides.value = _favOverrides.value.filterKeys { it in syncingFavs }
+        syncedFavState.keys.retainAll(syncingFavs)
     }
     fun removeDl(e: DlEntry) = removeDl(listOf(e))
 
@@ -477,8 +527,15 @@ fun MainScreen(vm: MainViewModel, ensureNotif: () -> Unit) {
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
-    val openPost: (Post) -> Unit = { selected = it }
+    val openPost: (Post) -> Unit = {
+        selected = it
+        vm.recordView(it.copy(isFavorited = vm.isPostFav(it)))
+    }
     val searchTag: (String) -> Unit = { vm.search(it); tab = 0 }
+
+    LaunchedEffect(vm) {
+        vm.favErrors.collect { snackbar.showSnackbar(it) }
+    }
 
     fun enterSelection(p: Post) { picking[p.id] = p }
     fun toggleSelection(p: Post) {
@@ -496,7 +553,7 @@ fun MainScreen(vm: MainViewModel, ensureNotif: () -> Unit) {
             if (AuthState.expired.collectAsState().value) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
-                    modifier = Modifier.clickable { tab = 3 },
+                    modifier = Modifier.clickable { tab = 4 },
                 ) {
                     Text(
                         "Session expired — tap to sign in again for favourites and full results",
@@ -512,12 +569,17 @@ fun MainScreen(vm: MainViewModel, ensureNotif: () -> Unit) {
                     count = chosen.size,
                     onClear = { picking.clear() },
                 ) {
+                    val unfav = tab == 1
                     TextButton(onClick = {
                         val list = chosen
                         picking.clear()
-                        vm.setFavs(list, true)
-                        scope.launch { snackbar.showSnackbar("Added ${list.size} to favourites") }
-                    }) { Text("♥ Favourite") }
+                        vm.setFavs(list, !unfav)
+                        scope.launch {
+                            snackbar.showSnackbar(
+                                if (unfav) "Removed ${list.size} from favourites" else "Added ${list.size} to favourites"
+                            )
+                        }
+                    }) { Text(if (unfav) "♡ Unfavourite" else "♥ Favourite") }
                     TextButton(onClick = {
                         val list = chosen
                         picking.clear()
@@ -538,6 +600,7 @@ fun MainScreen(vm: MainViewModel, ensureNotif: () -> Unit) {
                 listOf(
                     Triple("Browse", R.drawable.anim_nav_browse, R.drawable.nav_browse_off),
                     Triple("Favorites", R.drawable.anim_nav_favorites, R.drawable.nav_favorites_off),
+                    Triple("History", R.drawable.anim_nav_history, R.drawable.nav_history_off),
                     Triple("Downloads", R.drawable.anim_nav_downloads, R.drawable.nav_downloads_off),
                     Triple("Settings", R.drawable.anim_nav_settings, R.drawable.nav_settings_off),
                 ).forEachIndexed { i, (label, animRes, offRes) ->
@@ -558,7 +621,7 @@ fun MainScreen(vm: MainViewModel, ensureNotif: () -> Unit) {
                                 Icon(painter = painterResource(offRes), contentDescription = label)
                             }
                         },
-                        label = { Text(label) },
+                        label = { Text(label, maxLines = 1, softWrap = false) },
                     )
                 }
             }
@@ -569,7 +632,8 @@ fun MainScreen(vm: MainViewModel, ensureNotif: () -> Unit) {
             when (tab) {
                 0 -> BrowseScreen(vm, onCardTap, ::enterSelection, picking)
                 1 -> FavoritesScreen(vm, onCardTap, ::enterSelection, picking)
-                2 -> DownloadsScreen(vm)
+                2 -> HistoryScreen(vm, onCardTap, ::enterSelection, picking)
+                3 -> DownloadsScreen(vm)
                 else -> SettingsScreen(vm)
             }
         }
@@ -939,6 +1003,7 @@ private fun CachedThumb(post: Post, onOpen: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FavoritesScreen(
     vm: MainViewModel,
@@ -953,7 +1018,11 @@ fun FavoritesScreen(
     if (account != null) {
         val settled = items.loadState.refresh !is LoadState.Loading &&
             items.loadState.refresh !is LoadState.Error
-        Box(Modifier.fillMaxSize()) {
+        PullToRefreshBox(
+            isRefreshing = items.loadState.refresh is LoadState.Loading && items.itemCount > 0,
+            onRefresh = { vm.clearSyncedFavOverrides(); items.refresh() },
+            modifier = Modifier.fillMaxSize(),
+        ) {
             if (items.itemCount == 0 && settled) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text("No favourites on ${account!!.name} yet")
@@ -961,7 +1030,8 @@ fun FavoritesScreen(
             } else if (items.itemCount > 0) {
                 LazyVerticalStaggeredGrid(columns = StaggeredGridCells.Fixed(columns), modifier = Modifier.fillMaxSize()) {
                     items(items.itemCount) { i ->
-                        items[i]?.let { post ->
+                        items[i]?.let { raw ->
+                            val post = if (raw.isFavorited) raw else raw.copy(isFavorited = true)
                             SelectableCard(post, post.id in picking, onOpen, onLongPress) {
                                 AsyncImage(
                                     model = post.previewUrl.ifEmpty { post.bestUrl },
@@ -988,6 +1058,76 @@ fun FavoritesScreen(
             items(favs.size) { i ->
                 val post = favs[i]
                 CachedThumb(post) { onOpen(post) }
+            }
+        }
+    }
+}
+
+@Composable
+fun HistoryScreen(
+    vm: MainViewModel,
+    onOpen: (Post) -> Unit,
+    onLongPress: (Post) -> Unit = {},
+    picking: Map<String, Post> = emptyMap(),
+) {
+    val entries by vm.viewHistory.collectAsState()
+    val columns by vm.columns.collectAsState()
+    if (entries.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("No history yet — open a post to see it here")
+        }
+        return
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("${entries.size} viewed", style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = { vm.clearViewHistory() }) { Text("Clear") }
+        }
+        LazyVerticalStaggeredGrid(columns = StaggeredGridCells.Fixed(columns), modifier = Modifier.fillMaxSize()) {
+            items(entries.size, key = { entries[it].post.id }) { i ->
+                val post = entries[i].post
+                var expired by remember(post.id) { mutableStateOf(false) }
+                SelectableCard(post, post.id in picking, onOpen, onLongPress) {
+                    Box {
+                        AsyncImage(
+                            model = post.previewUrl.ifEmpty { post.bestUrl },
+                            contentDescription = post.id,
+                            contentScale = ContentScale.Crop,
+                            onState = { if (it is AsyncImagePainter.State.Error) expired = true },
+                            modifier = Modifier.fillMaxWidth().aspectRatio(0.75f),
+                        )
+                        if (expired) {
+                            Surface(
+                                color = Color.Black.copy(alpha = 0.75f),
+                                modifier = Modifier.matchParentSize(),
+                            ) {
+                                Box(Modifier.padding(8.dp), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        "Saved link\nexpired",
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                        } else {
+                            Surface(
+                                color = Color.Black.copy(alpha = 0.6f),
+                                modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
+                            ) {
+                                Text(
+                                    (if (post.isVideo) "▶" else "") + post.rating.uppercase(),
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1176,13 +1316,17 @@ fun SettingsScreen(vm: MainViewModel) {
 @Composable
 fun ViewerDialog(post: Post, vm: MainViewModel, ensureNotif: () -> Unit, onSearchTag: (String) -> Unit, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
+    val account by vm.account.collectAsState()
     val favs by vm.favList.collectAsState()
-    val isFav = favs.any { it.id == post.id }
+    val favOverrides by vm.favOverrides.collectAsState()
+    val isFav = if (account != null) (favOverrides[post.id] ?: post.isFavorited) else favs.any { it.id == post.id }
     val mediaUrl = post.fileUrl.ifEmpty { post.bestUrl }
     val dl by vm.dl.collectAsState()
     val done = if (dl.running) dl.done else -1L
     val total = dl.total
-    val msg = dl.message
+    var favErr by remember(post.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(vm, post.id) { vm.favErrors.collect { favErr = it } }
+    val msg = favErr ?: dl.message
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
@@ -1190,7 +1334,7 @@ fun ViewerDialog(post: Post, vm: MainViewModel, ensureNotif: () -> Unit, onSearc
                 .windowInsetsPadding(WindowInsets.safeDrawing),
         ) {
             Row(Modifier.fillMaxWidth().padding(4.dp), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = { vm.toggleFav(post) }) { Text(if (isFav) "♥" else "♡", color = Color.White) }
+                TextButton(onClick = { favErr = null; vm.toggleFav(post) }) { Text(if (isFav) "♥" else "♡", color = Color.White) }
                 TextButton(onClick = {
                     ensureNotif()
                     vm.requestDownload(listOf(post)) { batch ->
